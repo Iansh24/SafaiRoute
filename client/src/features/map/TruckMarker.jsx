@@ -1,4 +1,5 @@
 // OWNER: Person 2
+import { useEffect, useRef } from 'react';
 import { Marker, Popup } from 'react-leaflet';
 import L from 'leaflet';
 
@@ -10,21 +11,40 @@ const truckIcon = L.divIcon({
   popupAnchor: [0, -14],
 });
 
-export default function TruckMarker({ truck }) {
-  if (!Number.isFinite(truck?.lat) || !Number.isFinite(truck?.lng)) {
+function isValidLatLngPair(pos) {
+  return Array.isArray(pos) && pos.length >= 2 && Number.isFinite(pos[0]) && Number.isFinite(pos[1]);
+}
+
+export default function TruckMarker({ truck, positionOverride = null }) {
+  const markerRef = useRef(null);
+
+  const hasOverride = isValidLatLngPair(positionOverride);
+  const lat = hasOverride ? positionOverride[0] : truck?.lat;
+  const lng = hasOverride ? positionOverride[1] : truck?.lng;
+  const hasValidPosition = Number.isFinite(lat) && Number.isFinite(lng);
+
+  useEffect(() => {
+    if (markerRef.current && hasValidPosition) {
+      markerRef.current.setLatLng([lat, lng]);
+    }
+  }, [lat, lng, hasValidPosition]);
+
+  if (!hasValidPosition) {
     return null;
   }
 
   return (
-    <Marker position={[truck.lat, truck.lng]} icon={truckIcon}>
+    <Marker ref={markerRef} position={[lat, lng]} icon={truckIcon}>
       <Popup>
         <div style={{ minWidth: '170px' }}>
-          <strong style={{ display: 'block', marginBottom: '4px' }}>{truck.name}</strong>
+          <strong style={{ display: 'block', marginBottom: '4px' }}>
+            {truck.name || 'Unnamed Truck'}
+          </strong>
           <div>Status: {truck.status || 'idle'}</div>
           <div>
-            Load: {truck.loadKg ?? 0} / {truck.capacityKg} kg
+            Load: {truck.loadKg ?? 0} / {truck.capacityKg ?? '—'} kg
           </div>
-          <div>Efficiency: {truck.kmPerLitre} km/L</div>
+          <div>Efficiency: {truck.kmPerLitre ?? '—'} km/L</div>
         </div>
       </Popup>
     </Marker>
