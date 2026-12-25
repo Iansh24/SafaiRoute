@@ -4,6 +4,7 @@ import { MapContainer, TileLayer, CircleMarker, Marker, Popup, Polyline, useMap 
 import L from 'leaflet';
 import { APP_CONFIG } from '../../config';
 import { tickSimulation } from '../../api/sim';
+import { getLatestRoute } from '../../api/routes';
 import TruckMarker from './TruckMarker';
 import Legend from './Legend';
 
@@ -103,6 +104,10 @@ export default function MapView({ bins = [], trucks = [], dumps = [], plan = nul
   const [liveTrucks, setLiveTrucks] = useState(() => (Array.isArray(trucks) ? trucks : []));
   const [livePlan, setLivePlan] = useState(plan);
   const [animatedPositions, setAnimatedPositions] = useState({});
+  const [planView, setPlanView] = useState(() => (plan?.type === 'fixed' ? 'fixed' : 'optimized'));
+  const [comparePlan, setComparePlan] = useState(null);
+  const [loadingPlanView, setLoadingPlanView] = useState(false);
+  const [planViewError, setPlanViewError] = useState('');
 
   const isMountedRef = useRef(true);
   const tickInFlightRef = useRef(false);
@@ -129,17 +134,56 @@ export default function MapView({ bins = [], trucks = [], dumps = [], plan = nul
 
   useEffect(() => {
     setLivePlan(plan);
+    setPlanView(plan?.type === 'fixed' ? 'fixed' : 'optimized');
+    setComparePlan(null);
+    setPlanViewError('');
     setAnimatedPositions({});
     animStateRef.current.clear();
     lastTickErrorAtRef.current = 0;
   }, [plan]);
 
+  const activePropPlanType = livePlan?.type === 'fixed' ? 'fixed' : 'optimized';
+  const isViewingActivePlan = planView === activePropPlanType;
+  const displayedPlan = isViewingActivePlan ? livePlan : comparePlan;
+
+  const handlePlanViewChange = async (nextType) => {
+    if (nextType === planView) return;
+
+    setPlanView(nextType);
+    setPlanViewError('');
+
+    if (nextType === activePropPlanType) {
+      setComparePlan(null);
+      return;
+    }
+
+    setLoadingPlanView(true);
+    try {
+      const fetched = await getLatestRoute(nextType);
+      if (!isMountedRef.current) return;
+      setComparePlan(fetched && typeof fetched === 'object' ? fetched : null);
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      setComparePlan(null);
+      setPlanViewError(`Failed to load ${nextType} plan: ${err?.message || 'Unexpected error'}`);
+    } finally {
+      if (isMountedRef.current) {
+        setLoadingPlanView(false);
+      }
+    }
+  };
+
   const validBins = useMemo(() => (Array.isArray(bins) ? bins.filter(hasValidCoords) : []), [bins]);
   const validTrucks = useMemo(() => (Array.isArray(liveTrucks) ? liveTrucks.filter(hasValidCoords) : []), [liveTrucks]);
   const validDumps = useMemo(() => (Array.isArray(dumps) ? dumps.filter(hasValidCoords) : []), [dumps]);
 
-  const binNamesById = useMemo(
-    () => new Map((Array.isArray(bins) ? bins : []).filter((b) => b?._id != null).map((b) => [String(b._id), b.name])),
+  const binMetaById = useMemo(
+    () =>
+      new Map(
+        (Array.isArray(bins) ? bins : [])
+          .filter((b) => b?._id != null)
+          .map((b) => [String(b._id), { name: b.name, area: b.area, type: b.type }])
+      ),
     [bins]
   );
 
@@ -159,8 +203,8 @@ export default function MapView({ bins = [], trucks = [], dumps = [], plan = nul
   );
 
   const validRoutes = useMemo(() => {
-    if (!Array.isArray(livePlan?.routes)) return [];
-    return livePlan.routes
+    if (!Array.isArray(displayedPlan?.routes)) return [];
+    return displayedPlan.routes
       .filter((route) => Boolean(route))
       .map((route, idx) => {
         const geometry = Array.isArray(route.geometry)
@@ -181,13 +225,14 @@ export default function MapView({ bins = [], trucks = [], dumps = [], plan = nul
           stops,
         };
       });
-  }, [livePlan, truckNamesById]);
+  }, [displayedPlan, truckNamesById]);
 
   const hasPendingStops = useMemo(
     () =>
+      isViewingActivePlan &&
       Boolean(livePlan?._id) &&
       validRoutes.some((route) => route.truckIdKey && route.stops.some((stop) => !stop.done)),
-    [livePlan?._id, validRoutes]
+    [isViewingActivePlan, livePlan?._id, validRoutes]
   );
 
   useEffect(() => {
@@ -324,16 +369,18 @@ export default function MapView({ bins = [], trucks = [], dumps = [], plan = nul
   }, [validBins, validTrucks, validDumps, validRoutes]);
 
   const fitKey = useMemo(
-    () => `${validBins.length}|${validDumps.length}|${validTrucks.length}|${livePlan?._id || 'no-plan'}`,
-    [validBins.length, validDumps.length, validTrucks.length, livePlan?._id]
+    () => `${validBins.length}|${validDumps.length}|${validTrucks.length}|${displayedPlan?._id || planView}`,
+    [validBins.length, validDumps.length, validTrucks.length, displayedPlan?._id, planView]
   );
 
   const routePolylines = useMemo(
     () =>
-      validRoutes.map((route) =>
-        route.geometry.length > 1 ? (
+      validRoutes.map((route) => {
+        const doneCount = route.stops.filter((s) => s.done).length;
+        const pendingCount = route.stops.length - doneCount;
+        return route.geometry.length > 1 ? (
           <Polyline
-            key={route.key}
+            key={`${planView}-${route.key}`}
             positions={route.geometry}
             pathOptions={{
               color: route.color,
@@ -342,20 +389,21 @@ export default function MapView({ bins = [], trucks = [], dumps = [], plan = nul
             }}
           >
             <Popup>
-              <div style={{ minWidth: '170px' }}>
+              <div style={{ minWidth: '185px' }}>
                 <strong style={{ display: 'block', marginBottom: '4px' }}>{route.truckName}</strong>
-                {livePlan?.type ? <div>Plan: {livePlan.type}</div> : null}
-                {route.distanceKm !== null ? <div>Distance: {route.distanceKm.toFixed(1)} km</div> : null}
+                <div>Plan type: {displayedPlan?.type || planView}</div>
+                {route.distanceKm !== null ? (
+                  <div>Distance (est.): {route.distanceKm.toFixed(1)} km</div>
+                ) : null}
                 <div>
-                  Stops: {route.stops.length}
-                  {route.stops.length > 0 ? ` (${route.stops.filter((s) => s.done).length} done)` : ''}
+                  Stops: {route.stops.length} ({doneCount} done, {pendingCount} pending)
                 </div>
               </div>
             </Popup>
           </Polyline>
-        ) : null
-      ),
-    [validRoutes, livePlan?.type]
+        ) : null;
+      }),
+    [validRoutes, displayedPlan?.type, planView]
   );
 
   const routeStopMarkers = useMemo(
@@ -365,26 +413,35 @@ export default function MapView({ bins = [], trucks = [], dumps = [], plan = nul
           const isDump = stop.kind === 'dump';
           const isDone = Boolean(stop.done);
           const refKey = stop.refId != null ? String(stop.refId) : '';
+          const binMeta = !isDump && refKey ? binMetaById.get(refKey) : null;
           const stopName = isDump
             ? (refKey && dumpNamesById.get(refKey)) || 'Dump Yard'
-            : (refKey && binNamesById.get(refKey)) || 'Bin';
+            : binMeta?.name || 'Bin';
           const loadKg = Number.isFinite(Number(stop.loadKg)) ? Math.round(Number(stop.loadKg) * 10) / 10 : null;
 
           return (
             <Marker
-              key={`${route.key}-stop-${refKey || stopIdx}-${stopIdx}`}
+              key={`${planView}-${route.key}-stop-${refKey || stopIdx}-${stopIdx}`}
               position={[stop.lat, stop.lng]}
               icon={getStopIcon(String(stopIdx + 1), route.color, isDone)}
               zIndexOffset={-100}
             >
               <Popup>
-                <div style={{ minWidth: '170px' }}>
+                <div style={{ minWidth: '190px' }}>
                   <strong style={{ display: 'block', marginBottom: '4px' }}>
                     Stop #{stopIdx + 1}: {stopName}
                   </strong>
                   <div>Truck: {route.truckName}</div>
-                  <div>Type: {isDump ? 'Dump Yard' : 'Bin'}</div>
-                  {loadKg !== null ? <div>Load after stop: {loadKg} kg</div> : null}
+                  <div>Type: {isDump ? 'Dump Yard' : `Bin${binMeta?.type ? ` (${binMeta.type})` : ''}`}</div>
+                  {binMeta?.area ? <div>Area: {binMeta.area}</div> : null}
+                  <div>
+                    Location: {stop.lat.toFixed(4)}, {stop.lng.toFixed(4)}
+                  </div>
+                  {loadKg !== null ? (
+                    <div>
+                      {isDump ? 'Load after dump (est.):' : 'Load after stop (est.):'} {loadKg} kg
+                    </div>
+                  ) : null}
                   <div>Status: {isDone ? 'Done' : 'Pending'}</div>
                 </div>
               </Popup>
@@ -392,7 +449,7 @@ export default function MapView({ bins = [], trucks = [], dumps = [], plan = nul
           );
         })
       ),
-    [validRoutes, binNamesById, dumpNamesById]
+    [validRoutes, binMetaById, dumpNamesById, planView]
   );
 
   const binMarkers = useMemo(
@@ -416,13 +473,16 @@ export default function MapView({ bins = [], trucks = [], dumps = [], plan = nul
             }}
           >
             <Popup>
-              <div style={{ minWidth: '170px' }}>
+              <div style={{ minWidth: '185px' }}>
                 <strong style={{ display: 'block', marginBottom: '4px' }}>{bin.name || 'Unnamed Bin'}</strong>
                 <div>Area: {bin.area || 'Unknown'}</div>
                 <div>Type: {bin.type || 'Unknown'}</div>
                 <div>
-                  Fill: <strong>{fillPct}%</strong>
+                  Fill (est.): <strong>{fillPct}%</strong>
                   {capacityKg !== null ? ` (${demandKg} / ${capacityKg} kg)` : ''}
+                </div>
+                <div style={{ fontSize: '11px', color: 'var(--color-text-muted)', marginTop: '2px' }}>
+                  Rule-based estimate (simulation)
                 </div>
               </div>
             </Popup>
@@ -436,10 +496,11 @@ export default function MapView({ bins = [], trucks = [], dumps = [], plan = nul
     () =>
       validTrucks.map((truck, idx) => {
         const key = truck._id != null ? String(truck._id) : `truck-${idx}`;
-        const override = truck._id != null ? animatedPositions[String(truck._id)] : null;
+        const override =
+          isViewingActivePlan && truck._id != null ? animatedPositions[String(truck._id)] : null;
         return <TruckMarker key={key} truck={truck} positionOverride={override} />;
       }),
-    [validTrucks, animatedPositions]
+    [validTrucks, animatedPositions, isViewingActivePlan]
   );
 
   const dumpMarkers = useMemo(
@@ -451,7 +512,7 @@ export default function MapView({ bins = [], trucks = [], dumps = [], plan = nul
               <strong style={{ display: 'block', marginBottom: '4px' }}>{dump.name || 'Unnamed Dump Yard'}</strong>
               <div>Dump Yard</div>
               <div>
-                {dump.lat.toFixed(4)}, {dump.lng.toFixed(4)}
+                Location: {dump.lat.toFixed(4)}, {dump.lng.toFixed(4)}
               </div>
             </div>
           </Popup>
@@ -460,8 +521,64 @@ export default function MapView({ bins = [], trucks = [], dumps = [], plan = nul
     [validDumps]
   );
 
+  const displayedTotalKm = Number.isFinite(Number(displayedPlan?.totalKm))
+    ? Number(displayedPlan.totalKm)
+    : null;
+  const hasDisplayedRoutes = validRoutes.length > 0;
+
   return (
     <div className="card map-card">
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
+          gap: '8px',
+          padding: '10px 14px',
+          borderBottom: '1px solid var(--color-border)',
+          background: 'var(--color-surface-muted)',
+        }}
+      >
+        <div className="tabs" role="tablist" aria-label="Route plan view">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={planView === 'optimized'}
+            className={`tab-btn ${planView === 'optimized' ? 'active' : ''}`}
+            onClick={() => handlePlanViewChange('optimized')}
+            style={{ padding: '4px 12px', fontSize: '12px' }}
+          >
+            Optimized
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={planView === 'fixed'}
+            className={`tab-btn ${planView === 'fixed' ? 'active' : ''}`}
+            onClick={() => handlePlanViewChange('fixed')}
+            style={{ padding: '4px 12px', fontSize: '12px' }}
+          >
+            Fixed
+          </button>
+        </div>
+
+        <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+          {loadingPlanView ? (
+            <span>Loading {planView} plan...</span>
+          ) : planViewError ? (
+            <span style={{ color: 'var(--color-danger)' }}>{planViewError}</span>
+          ) : hasDisplayedRoutes && displayedTotalKm !== null ? (
+            <span>
+              Total (est.): <strong>{displayedTotalKm.toFixed(1)} km</strong> &middot;{' '}
+              {validRoutes.length} {validRoutes.length === 1 ? 'route' : 'routes'}
+            </span>
+          ) : (
+            <span>No {planView} route plan available yet.</span>
+          )}
+        </div>
+      </div>
+
       <div className="map-wrapper">
         {loading && allPoints.length === 0 ? (
           <div className="state-box" style={{ height: '100%', justifyContent: 'center' }}>
