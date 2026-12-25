@@ -71,6 +71,33 @@ function findClosestGeometryIndex(geometry, lat, lng, startIndex = 0) {
   return bestIdx;
 }
 
+function getBinPriorityInfo(bin) {
+  const type = String(bin?.type || '').toLowerCase();
+  const fillPct = normalizeFillPct(bin?.fillPct);
+  const thresholds = { hospital: 40, market: 60, commercial: 60, residential: 60 };
+  const ranks = { hospital: 1, market: 2, commercial: 3, residential: 4 };
+  const threshold = thresholds[type] ?? 60;
+  const rank = ranks[type] ?? 5;
+  const selected = fillPct >= threshold;
+  const label = type ? type.charAt(0).toUpperCase() + type.slice(1) : 'Bin';
+
+  let reason;
+  if (!selected) {
+    reason = `Below threshold (${fillPct}% < ${threshold}%)`;
+  } else if (type === 'hospital') {
+    reason = `Hospital priority (${fillPct}% >= ${threshold}%)`;
+  } else {
+    reason = `${label} high fill (${fillPct}% >= ${threshold}%)`;
+  }
+
+  return {
+    selected,
+    rank,
+    threshold,
+    reason,
+  };
+}
+
 function normalizeFillPct(fillPct) {
   const num = Number(fillPct);
   if (!Number.isFinite(num)) return 0;
@@ -100,7 +127,14 @@ function FitBounds({ points, fitKey }) {
   return null;
 }
 
-export default function MapView({ bins = [], trucks = [], dumps = [], plan = null, loading = false }) {
+export default function MapView({
+  bins = [],
+  trucks = [],
+  dumps = [],
+  plan = null,
+  loading = false,
+  paused = false,
+}) {
   const [liveTrucks, setLiveTrucks] = useState(() => (Array.isArray(trucks) ? trucks : []));
   const [livePlan, setLivePlan] = useState(plan);
   const [animatedPositions, setAnimatedPositions] = useState({});
@@ -236,9 +270,11 @@ export default function MapView({ bins = [], trucks = [], dumps = [], plan = nul
   );
 
   useEffect(() => {
-    if (!hasPendingStops || !livePlan?._id) {
-      animStateRef.current.clear();
-      setAnimatedPositions({});
+    if (paused || !hasPendingStops || !livePlan?._id) {
+      if (!hasPendingStops || !livePlan?._id) {
+        animStateRef.current.clear();
+        setAnimatedPositions({});
+      }
       return undefined;
     }
 
@@ -355,7 +391,7 @@ export default function MapView({ bins = [], trucks = [], dumps = [], plan = nul
     return () => {
       window.clearInterval(intervalId);
     };
-  }, [hasPendingStops, livePlan?._id, validRoutes]);
+  }, [paused, hasPendingStops, livePlan?._id, validRoutes]);
 
   const allPoints = useMemo(() => {
     const pts = [];
@@ -459,6 +495,7 @@ export default function MapView({ bins = [], trucks = [], dumps = [], plan = nul
         const color = getBinColor(fillPct);
         const capacityKg = Number.isFinite(Number(bin.capacityKg)) ? Number(bin.capacityKg) : null;
         const demandKg = capacityKg !== null ? Math.round((capacityKg * fillPct) / 100) : null;
+        const priority = getBinPriorityInfo(bin);
 
         return (
           <CircleMarker
@@ -473,7 +510,7 @@ export default function MapView({ bins = [], trucks = [], dumps = [], plan = nul
             }}
           >
             <Popup>
-              <div style={{ minWidth: '185px' }}>
+              <div style={{ minWidth: '205px' }}>
                 <strong style={{ display: 'block', marginBottom: '4px' }}>{bin.name || 'Unnamed Bin'}</strong>
                 <div>Area: {bin.area || 'Unknown'}</div>
                 <div>Type: {bin.type || 'Unknown'}</div>
@@ -481,7 +518,23 @@ export default function MapView({ bins = [], trucks = [], dumps = [], plan = nul
                   Fill (est.): <strong>{fillPct}%</strong>
                   {capacityKg !== null ? ` (${demandKg} / ${capacityKg} kg)` : ''}
                 </div>
-                <div style={{ fontSize: '11px', color: 'var(--color-text-muted)', marginTop: '2px' }}>
+                <div
+                  style={{
+                    marginTop: '6px',
+                    paddingTop: '6px',
+                    borderTop: '1px solid #e2e8f0',
+                    fontSize: '12px',
+                  }}
+                >
+                  <div style={{ fontWeight: 600, color: priority.selected ? '#15803d' : '#64748b' }}>
+                    {priority.selected ? 'Selected for collection' : 'Not selected'}
+                  </div>
+                  <div>
+                    Zone rank: #{priority.rank} &middot; Threshold: {priority.threshold}%
+                  </div>
+                  <div>Reason: {priority.reason}</div>
+                </div>
+                <div style={{ fontSize: '11px', color: 'var(--color-text-muted)', marginTop: '4px' }}>
                   Rule-based estimate (simulation)
                 </div>
               </div>
