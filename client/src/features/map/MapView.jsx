@@ -1,12 +1,10 @@
 // OWNER: Person 2
 import { useEffect, useMemo } from 'react';
-import { MapContainer, TileLayer, CircleMarker, Marker, Popup, Polyline, useMap } from 'react-leaflet';
+import { MapContainer, TileLayer, CircleMarker, Marker, Popup, useMap } from 'react-leaflet';
 import L from 'leaflet';
 import { APP_CONFIG } from '../../config';
 import TruckMarker from './TruckMarker';
 import Legend from './Legend';
-
-const ROUTE_COLORS = ['#15803d', '#1d4ed8', '#d97706', '#7c3aed', '#0f766e'];
 
 const dumpIcon = L.divIcon({
   className: 'custom-map-pin',
@@ -16,9 +14,20 @@ const dumpIcon = L.divIcon({
   popupAnchor: [0, -14],
 });
 
+function hasValidCoords(item) {
+  return Boolean(item) && Number.isFinite(item.lat) && Number.isFinite(item.lng);
+}
+
+function normalizeFillPct(fillPct) {
+  const num = Number(fillPct);
+  if (!Number.isFinite(num)) return 0;
+  return Math.max(0, Math.min(100, num));
+}
+
 function getBinColor(fillPct) {
-  if (fillPct >= 80) return '#dc2626';
-  if (fillPct >= 50) return '#eab308';
+  const fill = normalizeFillPct(fillPct);
+  if (fill >= 80) return '#dc2626';
+  if (fill >= 50) return '#eab308';
   return '#16a34a';
 }
 
@@ -36,14 +45,81 @@ function FitBounds({ points }) {
   return null;
 }
 
-export default function MapView({ bins = [], trucks = [], dumps = [], plan, loading }) {
+export default function MapView({ bins = [], trucks = [], dumps = [], plan = null, loading = false }) {
+  // `plan` is accepted to preserve the dashboard contract; route polylines belong to Step 2.
+  void plan;
+
+  const validBins = useMemo(() => (Array.isArray(bins) ? bins.filter(hasValidCoords) : []), [bins]);
+  const validTrucks = useMemo(() => (Array.isArray(trucks) ? trucks.filter(hasValidCoords) : []), [trucks]);
+  const validDumps = useMemo(() => (Array.isArray(dumps) ? dumps.filter(hasValidCoords) : []), [dumps]);
+
   const allPoints = useMemo(() => {
     const pts = [];
-    bins.forEach((b) => Number.isFinite(b.lat) && Number.isFinite(b.lng) && pts.push([b.lat, b.lng]));
-    trucks.forEach((t) => Number.isFinite(t.lat) && Number.isFinite(t.lng) && pts.push([t.lat, t.lng]));
-    dumps.forEach((d) => Number.isFinite(d.lat) && Number.isFinite(d.lng) && pts.push([d.lat, d.lng]));
+    validBins.forEach((b) => pts.push([b.lat, b.lng]));
+    validTrucks.forEach((t) => pts.push([t.lat, t.lng]));
+    validDumps.forEach((d) => pts.push([d.lat, d.lng]));
     return pts;
-  }, [bins, trucks, dumps]);
+  }, [validBins, validTrucks, validDumps]);
+
+  const binMarkers = useMemo(
+    () =>
+      validBins.map((bin, idx) => {
+        const fillPct = normalizeFillPct(bin.fillPct);
+        const color = getBinColor(fillPct);
+        const capacityKg = Number.isFinite(Number(bin.capacityKg)) ? Number(bin.capacityKg) : null;
+        const demandKg = capacityKg !== null ? Math.round((capacityKg * fillPct) / 100) : null;
+
+        return (
+          <CircleMarker
+            key={bin._id || `bin-${idx}`}
+            center={[bin.lat, bin.lng]}
+            radius={7}
+            pathOptions={{
+              color: '#ffffff',
+              weight: 1.5,
+              fillColor: color,
+              fillOpacity: 0.9,
+            }}
+          >
+            <Popup>
+              <div style={{ minWidth: '170px' }}>
+                <strong style={{ display: 'block', marginBottom: '4px' }}>{bin.name || 'Unnamed Bin'}</strong>
+                <div>Area: {bin.area || 'Unknown'}</div>
+                <div>Type: {bin.type || 'Unknown'}</div>
+                <div>
+                  Fill: <strong>{fillPct}%</strong>
+                  {capacityKg !== null ? ` (${demandKg} / ${capacityKg} kg)` : ''}
+                </div>
+              </div>
+            </Popup>
+          </CircleMarker>
+        );
+      }),
+    [validBins]
+  );
+
+  const truckMarkers = useMemo(
+    () => validTrucks.map((truck, idx) => <TruckMarker key={truck._id || `truck-${idx}`} truck={truck} />),
+    [validTrucks]
+  );
+
+  const dumpMarkers = useMemo(
+    () =>
+      validDumps.map((dump, idx) => (
+        <Marker key={dump._id || `dump-${idx}`} position={[dump.lat, dump.lng]} icon={dumpIcon}>
+          <Popup>
+            <div>
+              <strong style={{ display: 'block', marginBottom: '4px' }}>{dump.name || 'Unnamed Dump Yard'}</strong>
+              <div>Dump Yard</div>
+              <div>
+                {dump.lat.toFixed(4)}, {dump.lng.toFixed(4)}
+              </div>
+            </div>
+          </Popup>
+        </Marker>
+      )),
+    [validDumps]
+  );
 
   return (
     <div className="card map-card">
@@ -65,66 +141,9 @@ export default function MapView({ bins = [], trucks = [], dumps = [], plan, load
             />
             <FitBounds points={allPoints} />
 
-            {(plan?.routes || []).map((route, idx) =>
-              route.geometry?.length > 1 ? (
-                <Polyline
-                  key={route.truckId || idx}
-                  positions={route.geometry}
-                  pathOptions={{
-                    color: ROUTE_COLORS[idx % ROUTE_COLORS.length],
-                    weight: 4,
-                    opacity: 0.85,
-                  }}
-                />
-              ) : null
-            )}
-
-            {bins.map((bin) => {
-              const color = getBinColor(bin.fillPct);
-              const demandKg = Math.round(((bin.capacityKg || 0) * (bin.fillPct || 0)) / 100);
-              return (
-                <CircleMarker
-                  key={bin._id}
-                  center={[bin.lat, bin.lng]}
-                  radius={7}
-                  pathOptions={{
-                    color: '#ffffff',
-                    weight: 1.5,
-                    fillColor: color,
-                    fillOpacity: 0.9,
-                  }}
-                >
-                  <Popup>
-                    <div style={{ minWidth: '170px' }}>
-                      <strong style={{ display: 'block', marginBottom: '4px' }}>{bin.name}</strong>
-                      <div>Area: {bin.area}</div>
-                      <div>Type: {bin.type}</div>
-                      <div>
-                        Fill: <strong>{bin.fillPct}%</strong> ({demandKg} / {bin.capacityKg} kg)
-                      </div>
-                    </div>
-                  </Popup>
-                </CircleMarker>
-              );
-            })}
-
-            {trucks.map((truck) => (
-              <TruckMarker key={truck._id} truck={truck} />
-            ))}
-
-            {dumps.map((dump) => (
-              <Marker key={dump._id} position={[dump.lat, dump.lng]} icon={dumpIcon}>
-                <Popup>
-                  <div>
-                    <strong style={{ display: 'block', marginBottom: '4px' }}>{dump.name}</strong>
-                    <div>Dump Yard</div>
-                    <div>
-                      {dump.lat.toFixed(4)}, {dump.lng.toFixed(4)}
-                    </div>
-                  </div>
-                </Popup>
-              </Marker>
-            ))}
+            {binMarkers}
+            {truckMarkers}
+            {dumpMarkers}
           </MapContainer>
         )}
       </div>
