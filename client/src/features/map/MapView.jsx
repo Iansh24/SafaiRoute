@@ -1,10 +1,12 @@
 // OWNER: Person 2
 import { useEffect, useMemo } from 'react';
-import { MapContainer, TileLayer, CircleMarker, Marker, Popup, useMap } from 'react-leaflet';
+import { MapContainer, TileLayer, CircleMarker, Marker, Popup, Polyline, useMap } from 'react-leaflet';
 import L from 'leaflet';
 import { APP_CONFIG } from '../../config';
 import TruckMarker from './TruckMarker';
 import Legend from './Legend';
+
+const ROUTE_COLORS = ['#15803d', '#1d4ed8', '#d97706', '#7c3aed', '#0f766e', '#db2777', '#0284c7', '#be123c'];
 
 const dumpIcon = L.divIcon({
   className: 'custom-map-pin',
@@ -14,8 +16,34 @@ const dumpIcon = L.divIcon({
   popupAnchor: [0, -14],
 });
 
+const stopIconCache = new Map();
+
+function getStopIcon(label, color, done) {
+  const key = `${color}|${label}|${done ? '1' : '0'}`;
+  if (stopIconCache.has(key)) {
+    return stopIconCache.get(key);
+  }
+
+  const bg = done ? '#64748b' : color;
+  const text = done ? '&#10003;' : label;
+  const icon = L.divIcon({
+    className: 'custom-map-pin',
+    html: `<div style="width:18px;height:18px;border-radius:50%;background:${bg};color:#fff;font-size:10px;font-weight:700;display:flex;align-items:center;justify-content:center;border:1.5px solid #fff;box-shadow:0 1px 3px rgba(15,23,42,0.35);line-height:1;">${text}</div>`,
+    iconSize: [18, 18],
+    iconAnchor: [9, 9],
+    popupAnchor: [0, -10],
+  });
+
+  stopIconCache.set(key, icon);
+  return icon;
+}
+
 function hasValidCoords(item) {
   return Boolean(item) && Number.isFinite(item.lat) && Number.isFinite(item.lng);
+}
+
+function isValidLatLngPair(point) {
+  return Array.isArray(point) && point.length >= 2 && Number.isFinite(point[0]) && Number.isFinite(point[1]);
 }
 
 function normalizeFillPct(fillPct) {
@@ -46,20 +74,127 @@ function FitBounds({ points }) {
 }
 
 export default function MapView({ bins = [], trucks = [], dumps = [], plan = null, loading = false }) {
-  // `plan` is accepted to preserve the dashboard contract; route polylines belong to Step 2.
-  void plan;
-
   const validBins = useMemo(() => (Array.isArray(bins) ? bins.filter(hasValidCoords) : []), [bins]);
   const validTrucks = useMemo(() => (Array.isArray(trucks) ? trucks.filter(hasValidCoords) : []), [trucks]);
   const validDumps = useMemo(() => (Array.isArray(dumps) ? dumps.filter(hasValidCoords) : []), [dumps]);
+
+  const binNamesById = useMemo(
+    () => new Map((Array.isArray(bins) ? bins : []).filter((b) => b?._id != null).map((b) => [String(b._id), b.name])),
+    [bins]
+  );
+
+  const truckNamesById = useMemo(
+    () =>
+      new Map((Array.isArray(trucks) ? trucks : []).filter((t) => t?._id != null).map((t) => [String(t._id), t.name])),
+    [trucks]
+  );
+
+  const dumpNamesById = useMemo(
+    () => new Map((Array.isArray(dumps) ? dumps : []).filter((d) => d?._id != null).map((d) => [String(d._id), d.name])),
+    [dumps]
+  );
+
+  const validRoutes = useMemo(() => {
+    if (!Array.isArray(plan?.routes)) return [];
+    return plan.routes
+      .filter((route) => Boolean(route))
+      .map((route, idx) => {
+        const geometry = Array.isArray(route.geometry)
+          ? route.geometry.filter(isValidLatLngPair).map(([lat, lng]) => [lat, lng])
+          : [];
+        const stops = Array.isArray(route.stops) ? route.stops.filter(hasValidCoords) : [];
+        const truckIdKey = route.truckId != null ? String(route.truckId) : '';
+        const truckName = (truckIdKey && truckNamesById.get(truckIdKey)) || `Truck ${idx + 1}`;
+        const distanceKm = Number.isFinite(Number(route.distanceKm)) ? Number(route.distanceKm) : null;
+
+        return {
+          key: truckIdKey || `route-${idx}`,
+          truckName,
+          distanceKm,
+          color: ROUTE_COLORS[idx % ROUTE_COLORS.length],
+          geometry,
+          stops,
+        };
+      });
+  }, [plan, truckNamesById]);
 
   const allPoints = useMemo(() => {
     const pts = [];
     validBins.forEach((b) => pts.push([b.lat, b.lng]));
     validTrucks.forEach((t) => pts.push([t.lat, t.lng]));
     validDumps.forEach((d) => pts.push([d.lat, d.lng]));
+    validRoutes.forEach((route) => {
+      route.stops.forEach((s) => pts.push([s.lat, s.lng]));
+    });
     return pts;
-  }, [validBins, validTrucks, validDumps]);
+  }, [validBins, validTrucks, validDumps, validRoutes]);
+
+  const routePolylines = useMemo(
+    () =>
+      validRoutes.map((route) =>
+        route.geometry.length > 1 ? (
+          <Polyline
+            key={route.key}
+            positions={route.geometry}
+            pathOptions={{
+              color: route.color,
+              weight: 4,
+              opacity: 0.85,
+            }}
+          >
+            <Popup>
+              <div style={{ minWidth: '170px' }}>
+                <strong style={{ display: 'block', marginBottom: '4px' }}>{route.truckName}</strong>
+                {plan?.type ? <div>Plan: {plan.type}</div> : null}
+                {route.distanceKm !== null ? <div>Distance: {route.distanceKm.toFixed(1)} km</div> : null}
+                <div>
+                  Stops: {route.stops.length}
+                  {route.stops.length > 0 ? ` (${route.stops.filter((s) => s.done).length} done)` : ''}
+                </div>
+              </div>
+            </Popup>
+          </Polyline>
+        ) : null
+      ),
+    [validRoutes, plan?.type]
+  );
+
+  const routeStopMarkers = useMemo(
+    () =>
+      validRoutes.flatMap((route) =>
+        route.stops.map((stop, stopIdx) => {
+          const isDump = stop.kind === 'dump';
+          const isDone = Boolean(stop.done);
+          const refKey = stop.refId != null ? String(stop.refId) : '';
+          const stopName = isDump
+            ? (refKey && dumpNamesById.get(refKey)) || 'Dump Yard'
+            : (refKey && binNamesById.get(refKey)) || 'Bin';
+          const loadKg = Number.isFinite(Number(stop.loadKg)) ? Math.round(Number(stop.loadKg) * 10) / 10 : null;
+
+          return (
+            <Marker
+              key={`${route.key}-stop-${refKey || stopIdx}-${stopIdx}`}
+              position={[stop.lat, stop.lng]}
+              icon={getStopIcon(String(stopIdx + 1), route.color, isDone)}
+              zIndexOffset={-100}
+            >
+              <Popup>
+                <div style={{ minWidth: '170px' }}>
+                  <strong style={{ display: 'block', marginBottom: '4px' }}>
+                    Stop #{stopIdx + 1}: {stopName}
+                  </strong>
+                  <div>Truck: {route.truckName}</div>
+                  <div>Type: {isDump ? 'Dump Yard' : 'Bin'}</div>
+                  {loadKg !== null ? <div>Load after stop: {loadKg} kg</div> : null}
+                  <div>Status: {isDone ? 'Done' : 'Pending'}</div>
+                </div>
+              </Popup>
+            </Marker>
+          );
+        })
+      ),
+    [validRoutes, binNamesById, dumpNamesById]
+  );
 
   const binMarkers = useMemo(
     () =>
@@ -141,7 +276,9 @@ export default function MapView({ bins = [], trucks = [], dumps = [], plan = nul
             />
             <FitBounds points={allPoints} />
 
+            {routePolylines}
             {binMarkers}
+            {routeStopMarkers}
             {truckMarkers}
             {dumpMarkers}
           </MapContainer>
