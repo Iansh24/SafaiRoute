@@ -1,12 +1,16 @@
 // OWNER: Person 2
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { MapContainer, TileLayer, CircleMarker, Marker, Popup, Polyline, useMap } from 'react-leaflet';
 import L from 'leaflet';
 import { APP_CONFIG } from '../../config';
+import { tickSimulation } from '../../api/sim';
 import TruckMarker from './TruckMarker';
 import Legend from './Legend';
 
 const ROUTE_COLORS = ['#15803d', '#1d4ed8', '#d97706', '#7c3aed', '#0f766e', '#db2777', '#0284c7', '#be123c'];
+const ANIMATION_INTERVAL_MS = 180;
+const MAX_STEPS_PER_STOP = 18;
+const TICK_ERROR_COOLDOWN_MS = 3000;
 
 const dumpIcon = L.divIcon({
   className: 'custom-map-pin',
@@ -46,6 +50,26 @@ function isValidLatLngPair(point) {
   return Array.isArray(point) && point.length >= 2 && Number.isFinite(point[0]) && Number.isFinite(point[1]);
 }
 
+function findClosestGeometryIndex(geometry, lat, lng, startIndex = 0) {
+  if (geometry.length === 0 || !Number.isFinite(lat) || !Number.isFinite(lng)) return -1;
+
+  const from = Math.max(0, Math.min(startIndex, geometry.length - 1));
+  let bestIdx = from;
+  let bestDistSq = Infinity;
+
+  for (let i = from; i < geometry.length; i += 1) {
+    const dLat = geometry[i][0] - lat;
+    const dLng = geometry[i][1] - lng;
+    const distSq = dLat * dLat + dLng * dLng;
+    if (distSq < bestDistSq) {
+      bestDistSq = distSq;
+      bestIdx = i;
+    }
+  }
+
+  return bestIdx;
+}
+
 function normalizeFillPct(fillPct) {
   const num = Number(fillPct);
   if (!Number.isFinite(num)) return 0;
@@ -59,23 +83,59 @@ function getBinColor(fillPct) {
   return '#16a34a';
 }
 
-function FitBounds({ points }) {
+function FitBounds({ points, fitKey }) {
   const map = useMap();
+  const lastFitKeyRef = useRef('');
 
   useEffect(() => {
-    if (points.length === 0) return;
+    if (points.length === 0 || lastFitKeyRef.current === fitKey) return;
     const bounds = L.latLngBounds(points);
     if (bounds.isValid()) {
       map.fitBounds(bounds, { padding: [32, 32], maxZoom: 14 });
+      lastFitKeyRef.current = fitKey;
     }
-  }, [points, map]);
+  }, [points, fitKey, map]);
 
   return null;
 }
 
 export default function MapView({ bins = [], trucks = [], dumps = [], plan = null, loading = false }) {
+  const [liveTrucks, setLiveTrucks] = useState(() => (Array.isArray(trucks) ? trucks : []));
+  const [livePlan, setLivePlan] = useState(plan);
+  const [animatedPositions, setAnimatedPositions] = useState({});
+
+  const isMountedRef = useRef(true);
+  const tickInFlightRef = useRef(false);
+  const lastTickErrorAtRef = useRef(0);
+  const animStateRef = useRef(new Map());
+  const trucksRef = useRef(liveTrucks);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    trucksRef.current = liveTrucks;
+  }, [liveTrucks]);
+
+  useEffect(() => {
+    setLiveTrucks(Array.isArray(trucks) ? trucks : []);
+    setAnimatedPositions({});
+    animStateRef.current.clear();
+  }, [trucks]);
+
+  useEffect(() => {
+    setLivePlan(plan);
+    setAnimatedPositions({});
+    animStateRef.current.clear();
+    lastTickErrorAtRef.current = 0;
+  }, [plan]);
+
   const validBins = useMemo(() => (Array.isArray(bins) ? bins.filter(hasValidCoords) : []), [bins]);
-  const validTrucks = useMemo(() => (Array.isArray(trucks) ? trucks.filter(hasValidCoords) : []), [trucks]);
+  const validTrucks = useMemo(() => (Array.isArray(liveTrucks) ? liveTrucks.filter(hasValidCoords) : []), [liveTrucks]);
   const validDumps = useMemo(() => (Array.isArray(dumps) ? dumps.filter(hasValidCoords) : []), [dumps]);
 
   const binNamesById = useMemo(
@@ -85,8 +145,12 @@ export default function MapView({ bins = [], trucks = [], dumps = [], plan = nul
 
   const truckNamesById = useMemo(
     () =>
-      new Map((Array.isArray(trucks) ? trucks : []).filter((t) => t?._id != null).map((t) => [String(t._id), t.name])),
-    [trucks]
+      new Map(
+        (Array.isArray(liveTrucks) ? liveTrucks : [])
+          .filter((t) => t?._id != null)
+          .map((t) => [String(t._id), t.name])
+      ),
+    [liveTrucks]
   );
 
   const dumpNamesById = useMemo(
@@ -95,8 +159,8 @@ export default function MapView({ bins = [], trucks = [], dumps = [], plan = nul
   );
 
   const validRoutes = useMemo(() => {
-    if (!Array.isArray(plan?.routes)) return [];
-    return plan.routes
+    if (!Array.isArray(livePlan?.routes)) return [];
+    return livePlan.routes
       .filter((route) => Boolean(route))
       .map((route, idx) => {
         const geometry = Array.isArray(route.geometry)
@@ -109,6 +173,7 @@ export default function MapView({ bins = [], trucks = [], dumps = [], plan = nul
 
         return {
           key: truckIdKey || `route-${idx}`,
+          truckIdKey,
           truckName,
           distanceKm,
           color: ROUTE_COLORS[idx % ROUTE_COLORS.length],
@@ -116,7 +181,136 @@ export default function MapView({ bins = [], trucks = [], dumps = [], plan = nul
           stops,
         };
       });
-  }, [plan, truckNamesById]);
+  }, [livePlan, truckNamesById]);
+
+  const hasPendingStops = useMemo(
+    () =>
+      Boolean(livePlan?._id) &&
+      validRoutes.some((route) => route.truckIdKey && route.stops.some((stop) => !stop.done)),
+    [livePlan?._id, validRoutes]
+  );
+
+  useEffect(() => {
+    if (!hasPendingStops || !livePlan?._id) {
+      animStateRef.current.clear();
+      setAnimatedPositions({});
+      return undefined;
+    }
+
+    const planId = livePlan._id;
+    const trucksById = new Map(
+      trucksRef.current.filter((t) => t?._id != null).map((t) => [String(t._id), t])
+    );
+
+    const activeSegments = [];
+    for (const route of validRoutes) {
+      if (!route.truckIdKey) continue;
+      const truck = trucksById.get(route.truckIdKey);
+      if (!truck) continue;
+
+      const nextStopIdx = route.stops.findIndex((stop) => !stop.done);
+      if (nextStopIdx === -1) {
+        animStateRef.current.delete(route.truckIdKey);
+        continue;
+      }
+
+      const nextStop = route.stops[nextStopIdx];
+      const existing = animStateRef.current.get(route.truckIdKey);
+      const isSameTarget =
+        existing && existing.planId === planId && existing.stopIdx === nextStopIdx;
+
+      if (isSameTarget) {
+        activeSegments.push(existing);
+        continue;
+      }
+
+      const startGeoIdx =
+        route.geometry.length > 0
+          ? Math.max(0, findClosestGeometryIndex(route.geometry, truck.lat, truck.lng, 0))
+          : -1;
+      const endGeoIdx =
+        route.geometry.length > 0
+          ? Math.max(
+              startGeoIdx,
+              findClosestGeometryIndex(route.geometry, nextStop.lat, nextStop.lng, startGeoIdx)
+            )
+          : -1;
+      const span = endGeoIdx > startGeoIdx ? endGeoIdx - startGeoIdx : 0;
+      const step = span > 0 ? Math.max(1, Math.ceil(span / MAX_STEPS_PER_STOP)) : 0;
+
+      const segment = {
+        truckIdKey: route.truckIdKey,
+        planId,
+        stopIdx: nextStopIdx,
+        geoIdx: startGeoIdx,
+        endGeoIdx,
+        step,
+        geometry: route.geometry,
+      };
+      animStateRef.current.set(route.truckIdKey, segment);
+      activeSegments.push(segment);
+    }
+
+    if (activeSegments.length === 0) {
+      return undefined;
+    }
+
+    const syncTickWithBackend = async () => {
+      if (tickInFlightRef.current) return;
+      if (Date.now() - lastTickErrorAtRef.current < TICK_ERROR_COOLDOWN_MS) return;
+
+      tickInFlightRef.current = true;
+      try {
+        const result = await tickSimulation(planId);
+        if (!isMountedRef.current) return;
+
+        if (Array.isArray(result?.trucks)) {
+          setLiveTrucks(result.trucks);
+        }
+        if (result?.plan && typeof result.plan === 'object') {
+          setLivePlan(result.plan);
+        }
+        setAnimatedPositions({});
+      } catch (err) {
+        lastTickErrorAtRef.current = Date.now();
+        console.warn('Simulation tick failed:', err?.message || err);
+      } finally {
+        tickInFlightRef.current = false;
+      }
+    };
+
+    const intervalId = window.setInterval(() => {
+      const nextOverrides = {};
+      let reachedStop = false;
+
+      for (const seg of activeSegments) {
+        if (seg.geometry.length === 0 || seg.geoIdx >= seg.endGeoIdx || seg.step === 0) {
+          reachedStop = true;
+          continue;
+        }
+
+        const nextIdx = Math.min(seg.endGeoIdx, seg.geoIdx + seg.step);
+        seg.geoIdx = nextIdx;
+        nextOverrides[seg.truckIdKey] = seg.geometry[nextIdx];
+
+        if (nextIdx >= seg.endGeoIdx) {
+          reachedStop = true;
+        }
+      }
+
+      if (isMountedRef.current && Object.keys(nextOverrides).length > 0) {
+        setAnimatedPositions((prev) => ({ ...prev, ...nextOverrides }));
+      }
+
+      if (reachedStop) {
+        syncTickWithBackend();
+      }
+    }, ANIMATION_INTERVAL_MS);
+
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, [hasPendingStops, livePlan?._id, validRoutes]);
 
   const allPoints = useMemo(() => {
     const pts = [];
@@ -128,6 +322,11 @@ export default function MapView({ bins = [], trucks = [], dumps = [], plan = nul
     });
     return pts;
   }, [validBins, validTrucks, validDumps, validRoutes]);
+
+  const fitKey = useMemo(
+    () => `${validBins.length}|${validDumps.length}|${validTrucks.length}|${livePlan?._id || 'no-plan'}`,
+    [validBins.length, validDumps.length, validTrucks.length, livePlan?._id]
+  );
 
   const routePolylines = useMemo(
     () =>
@@ -145,7 +344,7 @@ export default function MapView({ bins = [], trucks = [], dumps = [], plan = nul
             <Popup>
               <div style={{ minWidth: '170px' }}>
                 <strong style={{ display: 'block', marginBottom: '4px' }}>{route.truckName}</strong>
-                {plan?.type ? <div>Plan: {plan.type}</div> : null}
+                {livePlan?.type ? <div>Plan: {livePlan.type}</div> : null}
                 {route.distanceKm !== null ? <div>Distance: {route.distanceKm.toFixed(1)} km</div> : null}
                 <div>
                   Stops: {route.stops.length}
@@ -156,7 +355,7 @@ export default function MapView({ bins = [], trucks = [], dumps = [], plan = nul
           </Polyline>
         ) : null
       ),
-    [validRoutes, plan?.type]
+    [validRoutes, livePlan?.type]
   );
 
   const routeStopMarkers = useMemo(
@@ -234,8 +433,13 @@ export default function MapView({ bins = [], trucks = [], dumps = [], plan = nul
   );
 
   const truckMarkers = useMemo(
-    () => validTrucks.map((truck, idx) => <TruckMarker key={truck._id || `truck-${idx}`} truck={truck} />),
-    [validTrucks]
+    () =>
+      validTrucks.map((truck, idx) => {
+        const key = truck._id != null ? String(truck._id) : `truck-${idx}`;
+        const override = truck._id != null ? animatedPositions[String(truck._id)] : null;
+        return <TruckMarker key={key} truck={truck} positionOverride={override} />;
+      }),
+    [validTrucks, animatedPositions]
   );
 
   const dumpMarkers = useMemo(
@@ -274,7 +478,7 @@ export default function MapView({ bins = [], trucks = [], dumps = [], plan = nul
               attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
               url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
             />
-            <FitBounds points={allPoints} />
+            <FitBounds points={allPoints} fitKey={fitKey} />
 
             {routePolylines}
             {binMarkers}
